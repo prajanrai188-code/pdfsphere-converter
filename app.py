@@ -222,5 +222,128 @@ def pdf_to_powerpoint():
         return jsonify({"error": str(exc)}), 500
 
 
+@app.post("/api/v1/compress-pdf")
+def compress_pdf():
+    f = request.files.get("file")
+    if not f:
+        return jsonify({"error": "Missing file"}), 400
+
+    workdir = tempfile.mkdtemp(prefix="pdfsphere_compress_")
+    try:
+        in_path = os.path.join(workdir, "input.pdf")
+        base = os.path.splitext(f.filename or "document")[0]
+        out_name = f"PDFsphere_Compressed_{base}.pdf"
+        out_path = os.path.join(workdir, out_name)
+        f.save(in_path)
+
+        orig_size = os.path.getsize(in_path)
+
+        # Parse custom adjuster parameters safely
+        try:
+            dpi = int(float(request.form.get("dpi", "96")))
+        except ValueError:
+            dpi = 96
+        dpi = max(40, min(300, dpi))
+
+        try:
+            quality = int(float(request.form.get("quality", "50")))
+        except ValueError:
+            quality = 50
+        quality = max(10, min(95, quality))
+
+        level = (request.form.get("level", "custom") or "custom").lower()
+        if level == "extreme":
+            pdf_settings = "/screen"
+            dpi = min(dpi, 72)
+            quality = min(quality, 35)
+        elif level == "recommended":
+            pdf_settings = "/ebook"
+            dpi = min(dpi, 120)
+            quality = min(quality, 55)
+        elif level == "low":
+            pdf_settings = "/printer"
+            dpi = min(dpi, 150)
+            quality = min(quality, 75)
+        else:
+            pdf_settings = "/ebook"
+
+        cmd_with_out = [
+            "gs",
+            "-sDEVICE=pdfwrite",
+            "-dCompatibilityLevel=1.4",
+            f"-dPDFSETTINGS={pdf_settings}",
+            "-dNOPAUSE",
+            "-dQUIET",
+            "-dBATCH",
+            "-dSAFER",
+            "-dDetectDuplicateImages=true",
+            "-dCompressFonts=true",
+            "-dSubsetFonts=true",
+            "-dColorImageDownsampleType=/Bicubic",
+            f"-dColorImageResolution={dpi}",
+            "-dGrayImageDownsampleType=/Bicubic",
+            f"-dGrayImageResolution={dpi}",
+            "-dMonoImageDownsampleType=/Subsample",
+            f"-dMonoImageResolution={max(dpi, 150)}",
+            "-dDownsampleColorImages=true",
+            "-dDownsampleGrayImages=true",
+            "-dDownsampleMonoImages=true",
+            f"-dJPEGQ={quality}",
+            f"-sOutputFile={out_path}",
+            in_path,
+        ]
+
+        subprocess.run(
+            cmd_with_out,
+            check=True,
+            timeout=120,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        # Fallback: also try PyMuPDF garbage collection + deflate if needed
+        best_path = out_path if os.path.exists(out_path) and os.path.getsize(out_path) > 0 else in_path
+        best_size = os.path.getsize(best_path)
+
+        try:
+            import fitz
+
+            mupdf_path = os.path.join(workdir, "mupdf_out.pdf")
+            doc = fitz.open(in_path)
+            doc.save(
+                mupdf_path,
+                garbage=4,
+                deflate=True,
+                clean=True,
+                deflate_images=True,
+                deflate_fonts=True,
+            )
+            doc.close()
+            if os.path.exists(mupdf_path) and 0 < os.path.getsize(mupdf_path) < best_size:
+                best_path = mupdf_path
+                best_size = os.path.getsize(mupdf_path)
+        except Exception:
+            pass
+
+        # Never return a file larger than the original
+        if best_size >= orig_size:
+            best_path = in_path
+            best_size = orig_size
+
+        resp = send_file(
+            best_path,
+            mimetype="application/pdf",
+            as_attachment=True,
+            download_name=out_name,
+        )
+        resp.headers["X-Original-Size"] = str(orig_size)
+        resp.headers["X-Compressed-Size"] = str(best_size)
+        resp.call_on_close(lambda: _cleanup(workdir))
+        return resp
+    except Exception as exc:
+        _cleanup(workdir)
+        return jsonify({"error": str(exc)}), 500
+
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 7860)))

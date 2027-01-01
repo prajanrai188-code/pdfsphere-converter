@@ -1,8 +1,9 @@
 FROM python:3.11-slim
 
-# Install LibreOffice (soffice) for desktop-grade Office -> PDF conversion
+# Install LibreOffice (soffice) + Ghostscript (gs) for desktop-grade conversion & compression
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libreoffice \
+    ghostscript \
     fonts-dejavu \
     fonts-liberation \
     fonts-noto-core \
